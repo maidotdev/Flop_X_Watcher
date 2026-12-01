@@ -11,7 +11,7 @@ Where the posts come from: `api.fxtwitter.com` (free, public). If that fails, it
 The bot will give you two values to paste into GitHub:
 
 - `WEBHOOK_URL` — where the watcher sends new posts
-- `WEBHOOK_SECRET` — used to sign each request (header `X-Hub-Signature-256: sha256=<hex HMAC-SHA256 of the raw JSON body>`, GitHub style)
+- `WEBHOOK_SECRET` — sent as `Authorization: Bearer <WEBHOOK_SECRET>`, and used to sign the raw body (`X-Hub-Signature-256: sha256=<hex HMAC-SHA256>`, and `X-Signature` with the same hex)
 
 Do not share these. They are not in this folder.
 
@@ -27,7 +27,7 @@ Do not share these. They are not in this folder.
 5. Open the **Actions** tab, enable workflows if GitHub asks, pick **FLOP X watcher**, then click **Run workflow**.
    The first run only remembers posts already on the timeline and sends nothing (so you are not flooded). After that it runs on its own every ~15 minutes and POSTs only when a new matching post appears.
 
-How it works: each run checks the latest posts, and if any new ones match the testnet/earnings keywords, it sends them all in **one** webhook POST. It saves the ids it has already seen in `state.json`, which it commits back to the repo, so you never get the same post twice.
+How it works: each run checks the latest posts, and if any new ones match the testnet/earnings keywords, it sends them all in **one** webhook POST. It saves ids in `state.json` and commits that file back to the repo. Matching posts are saved only after the webhook returns a 2xx response, so a rejected delivery is retried instead of being dropped. Non-matching posts are saved without a delivery so they are not considered again.
 
 To forward every @flop_labs post, not just matching ones: **Settings → Secrets and variables → Actions → Variables** and add `FORWARD_ALL` = `1`.
 To change the keywords, edit the `KEYWORDS` list at the top of `watcher.py`.
@@ -39,7 +39,7 @@ Pick one:
 
 GitHub turns off scheduled workflows after 60 days with no repo activity. The state commits usually count as activity, but if runs stop, press "Enable workflow" again.
 
-The free post source (fxtwitter) is a public community API. It sometimes returns a brief 404 or 500; the script retries automatically. GitHub's runners can usually reach it, but a datacenter IP could be blocked later. If a run fails, GitHub emails you. The X syndication fallback is often rate-limited, so it is only a backup.
+The free post source (fxtwitter) is a public community API. It sometimes returns a brief 404 or 500; the script retries automatically. GitHub's runners can usually reach it, but a datacenter IP could be blocked later. If the webhook rejects a post, the run fails and GitHub emails you. If every free post source fails, the run logs the error and stays green. The X syndication fallback is often rate-limited, so it is only a backup.
 
 ## Option B - Your Windows laptop
 
@@ -68,7 +68,7 @@ Add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` as GitHub secrets (or env vars).
 ## Commands
 
 - `python watcher.py`: one check (POSTs to the webhook only if there are new matching posts)
-- `--dry-run`: print the webhook JSON (and the `X-Hub-Signature-256` if `WEBHOOK_SECRET` is set) instead of sending
+- `--dry-run`: print the webhook JSON and auth header names (the secret is not printed) instead of sending. Does not update `state.json`
 - `--loop --interval 15`: keep running, checking every 15 minutes
 - `--first-run-send 3`: on the very first run, also send the latest 3 matching posts (still one POST)
 - `--list 5`: show the latest 5 posts and whether they match
@@ -80,7 +80,9 @@ Add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` as GitHub secrets (or env vars).
 One POST per check that found new matching posts. Nothing is sent otherwise.
 
     Content-Type: application/json
-    X-Hub-Signature-256: sha256=<hmac-sha256 hex of the raw body, if WEBHOOK_SECRET is set>
+    Authorization: Bearer <WEBHOOK_SECRET>
+    X-Signature: <hmac-sha256 hex of the raw body>
+    X-Hub-Signature-256: sha256=<same hex>
 
     {
       "source": "flop_labs_x_watcher",
@@ -97,6 +99,9 @@ One POST per check that found new matching posts. Nothing is sent otherwise.
 
 ## Limits
 
-- fxtwitter is a free community service. It could go down or change. If both free sources fail, the run fails, and GitHub emails you about it.
+- If the free post sources are down or rate-limited, a scheduled run logs the error and exits 0, without changing state, so GitHub does not mark the workflow as failed.
+- Matching posts are only marked seen after the webhook POST succeeds, so a 401 or other delivery error can be retried on the next run.
+- The intake webhook requires an `Authorization: Bearer <WEBHOOK_SECRET>` header (the sender key), not only a signature header.
+- fxtwitter is a free community service. It could go down or change. If both free sources fail, a scheduled run logs the error and exits 0 so the workflow stays green; it tries again next time.
 - Reposts are skipped. Replies are skipped unless `INCLUDE_REPLIES=1`.
 - Long posts are fetched in full before they are sent.

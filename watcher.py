@@ -6,6 +6,7 @@ Sources: 1) api.fxtwitter.com (free)
          3) official X API v2 if X_BEARER_TOKEN is set.
 
 Primary notify: one HTTP POST to WEBHOOK_URL with all new matching posts.
+The request carries Authorization: Bearer <WEBHOOK_SECRET> and an HMAC of the raw body.
 Optional: also send Telegram if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are set.
 Sends nothing when there are no new matching posts.
 """
@@ -16,6 +17,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone, timedelta
 
@@ -129,18 +131,26 @@ def fetch_xapi():
     if not tok:
         raise RuntimeError("no X_BEARER_TOKEN")
     h = {"Authorization": f"Bearer {tok}"}
-    u = requests.get(
-        f"https://api.x.com/2/users/by/username/{ACCOUNT}", headers=h, timeout=30
-    ).json()["data"]["id"]
-    r = requests.get(
-        f"https://api.x.com/2/users/{u}/tweets",
-        headers=h,
-        timeout=30,
-        params={"max_results": 10, "tweet.fields": "created_at,note_tweet,in_reply_to_user_id"},
-    )
-    r.raise_for_status()
+    try:
+        user = requests.get(
+            f"https://api.x.com/2/users/by/username/{ACCOUNT}", headers=h, timeout=30
+        )
+        user.raise_for_status()
+        uid = user.json()["data"]["id"]
+        r = requests.get(
+            f"https://api.x.com/2/users/{uid}/tweets",
+            headers=h,
+            timeout=30,
+            params={"max_results": 10, "tweet.fields": "created_at,note_tweet,in_reply_to_user_id"},
+        )
+        r.raise_for_status()
+        data = r.json().get("data", [])
+    except requests.RequestException:
+        raise RuntimeError("x-api request failed") from None
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError("x-api response was not usable") from None
     out = []
-    for t in r.json().get("data", []):
+    for t in data:
         text = (t.get("note_tweet") or {}).get("text") or t["text"]
         ts = datetime.fromisoformat(t["created_at"].replace("Z", "+00:00")).timestamp()
         out.append(_post(t["id"], text, ts, reply=bool(t.get("in_reply_to_user_id"))))
@@ -181,7 +191,11 @@ def fetch():
             errs.append(f"{name}: empty")
         except Exception as e:
             errs.append(f"{name}: {e}")
-    raise RuntimeError("all sources failed: " + "; ".join(errs))
+    raise FetchError("all sources failed: " + "; ".join(errs))
+
+
+class FetchError(RuntimeError):
+    """Timeline source failed; scheduled jobs should log and exit 0, leaving state unchanged."""
 
 
 def matched_keywords(p):
@@ -220,29 +234,70 @@ def sign_body(raw, secret):
     return hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
 
 
+def authorization_value(secret):
+    """Return `Bearer <token>`, or "" when the secret has no token.
+
+    A secret that already starts with "Bearer " is not double-prefixed.
+    The scheme is always `Bearer`, even if the stored secret used a different case.
+    """
+    s = secret.strip()
+    if s.lower().startswith("bearer "):
+        s = s.split(None, 1)[1].strip()
+    if not s:
+        return ""
+    return "Bearer " + s
+
+
+def webhook_headers(raw):
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    secret = os.environ.get("WEBHOOK_SECRET")
+    if not secret:
+        return headers
+    auth = authorization_value(secret)
+    if not auth:
+        return headers
+    headers["Authorization"] = auth
+    # Sign with the raw secret so the previous HMAC verifier still matches.
+    sig = sign_body(raw, secret)
+    headers["X-Signature"] = sig
+    headers["X-Hub-Signature-256"] = "sha256=" + sig
+    return headers
+
+
 def post_webhook(posts, dry):
+    """POST the batch. Return True only after a real 2xx response.
+
+    A dry run prints the payload and returns False so nothing is marked seen.
+    """
     payload = payload_for(posts)
     raw = encode_body(payload)
+    headers = webhook_headers(raw)
     if dry:
         print("----- [DRY RUN] webhook payload -----")
         print(json.dumps(payload, ensure_ascii=False, indent=2))
-        secret = os.environ.get("WEBHOOK_SECRET")
-        if secret:
-            print("X-Hub-Signature-256: sha256=" + sign_body(raw, secret))
+        if "Authorization" in headers:
+            print("Authorization: Bearer <redacted>")
+            print("X-Signature:", headers["X-Signature"])
+            print("X-Hub-Signature-256:", headers["X-Hub-Signature-256"])
         else:
-            print("X-Hub-Signature-256: (WEBHOOK_SECRET not set, would omit header)")
+            print("Authorization: (WEBHOOK_SECRET not set, would omit auth headers)")
         print("--------------------------------------")
-        return
+        return False
     url = os.environ.get("WEBHOOK_URL")
     if not url:
-        sys.exit("WEBHOOK_URL must be set (or use --dry-run)")
-    headers = {"Content-Type": "application/json; charset=utf-8"}
-    secret = os.environ.get("WEBHOOK_SECRET")
-    if secret:
-        headers["X-Hub-Signature-256"] = "sha256=" + sign_body(raw, secret)
-    r = requests.post(url, data=raw, headers=headers, timeout=30)
-    if not r.ok:
-        raise RuntimeError(f"Webhook error {r.status_code}: {r.text[:200]}")
+        raise RuntimeError("WEBHOOK_URL must be set (or use --dry-run)")
+    if "Authorization" not in headers:
+        raise RuntimeError("WEBHOOK_SECRET must be set")
+    try:
+        r = requests.post(
+            url, data=raw, headers=headers, timeout=30, allow_redirects=False
+        )
+    except requests.RequestException:
+        raise RuntimeError("Webhook request failed") from None
+    if not 200 <= r.status_code < 300:
+        # Status only. Response bodies have echoed the bearer token.
+        raise RuntimeError(f"Webhook error {r.status_code}")
+    return True
 
 
 def fmt_telegram(p):
@@ -260,35 +315,89 @@ def send_telegram(msg, dry):
         print("----- [DRY RUN] Telegram message -----\n" + msg + "\n--------------------------------------")
         return
     tok, chat = os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"]
-    r = requests.post(
-        f"https://api.telegram.org/bot{tok}/sendMessage",
-        timeout=30,
-        data={"chat_id": chat, "text": msg[:4096], "disable_web_page_preview": "true"},
-    )
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{tok}/sendMessage",
+            timeout=30,
+            data={"chat_id": chat, "text": msg[:4096], "disable_web_page_preview": "true"},
+        )
+    except requests.RequestException:
+        raise RuntimeError("Telegram request failed") from None
     if not r.ok:
-        raise RuntimeError(f"Telegram error {r.status_code}: {r.text[:200]}")
+        raise RuntimeError(f"Telegram error {r.status_code}")
 
 
 def notify(posts, dry):
-    """Send one webhook POST for the whole batch. Optionally also Telegram."""
+    """Send one webhook POST for the whole batch. Optionally also Telegram.
+
+    Returns True only after a real 2xx webhook response. Telegram is optional:
+    a Telegram failure must not undo a webhook delivery.
+    """
     if not posts:
-        return
-    post_webhook(posts, dry)
+        return True
+    delivered = post_webhook(posts, dry)
+    if not delivered:
+        return False
     if telegram_configured():
         for p in posts:
-            send_telegram(fmt_telegram(p), dry)
+            try:
+                send_telegram(fmt_telegram(p), dry)
+            except Exception as e:
+                print("telegram failed:", e, file=sys.stderr)
+    return True
 
 
 def load_state():
-    try:
-        return json.load(open(STATE_FILE))
-    except Exception:
+    """Return parsed state, or None when the file does not exist yet.
+
+    A missing file is the first run. A present but unreadable file must fail
+    the run instead of being treated as a first run, which would mark the
+    current timeline seen without delivering it.
+    """
+    if not os.path.exists(STATE_FILE):
         return None
+    with open(STATE_FILE, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or not isinstance(data.get("seen"), list):
+        raise RuntimeError("state.json must be an object with a seen list")
+    return data
 
 
 def save_state(st):
-    st["seen"] = st["seen"][-300:]
-    json.dump(st, open(STATE_FILE, "w"), indent=1)
+    st["seen"] = list(st["seen"])[-300:]
+    st["last_id"] = str(st.get("last_id") or "0")
+    directory = os.path.dirname(os.path.abspath(STATE_FILE)) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".state-", suffix=".json", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(st, f, indent=1)
+            f.write("\n")
+        os.replace(tmp, STATE_FILE)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def _advance_last_id(st, posts):
+    """Move last_id forward only through posts that are already in seen.
+
+    Posts are walked oldest-first. The first id above the watermark that is
+    not in seen stops the walk, so a failed delivery cannot be skipped by a
+    newer post that was fetched in the same batch.
+    """
+    seen = set(st["seen"])
+    current = int(st.get("last_id") or "0")
+    for p in sorted(posts, key=lambda item: int(item["id"])):
+        pid = int(p["id"])
+        if pid <= current:
+            continue
+        if p["id"] not in seen:
+            break
+        current = pid
+    st["last_id"] = str(current)
 
 
 def check(dry=False, first_n=0, verbose=False):
@@ -300,28 +409,52 @@ def check(dry=False, first_n=0, verbose=False):
         # First run: remember everything already on the timeline, do not flood.
         to_send = [full_text(p) for p in reversed([p for p in posts if relevant(p)][:first_n])]
         st = {"seen": [p["id"] for p in posts], "last_id": posts[0]["id"] if posts else "0"}
-        save_state(st)
+        if dry:
+            if to_send:
+                notify(to_send, True)
+            if verbose:
+                print("Dry run: state not updated.")
+            return
         if to_send:
-            notify(to_send, dry)
+            notify(to_send, False)
         elif verbose:
             print("First run: marked existing posts as seen, nothing sent.")
+        save_state(st)
         return
+    st["seen"] = [str(x) for x in st["seen"]]
+    st["last_id"] = str(st.get("last_id") or "0")
+    before_seen = list(st["seen"])
+    before_last = st["last_id"]
     seen = set(st["seen"])
-    new = [p for p in posts if p["id"] not in seen and int(p["id"]) > int(st.get("last_id", "0"))]
+    watermark = int(before_last)
+    new = [p for p in posts if p["id"] not in seen and int(p["id"]) > watermark]
     matching = []
+    skipped_ids = []
     for p in reversed(new):  # oldest first
         if relevant(p):
             matching.append(full_text(p))
+        else:
+            skipped_ids.append(p["id"])
+            if verbose:
+                print("skip (no keyword):", p["id"])
+    if dry:
+        if matching:
+            notify(matching, True)
         elif verbose:
-            print("skip (no keyword):", p["id"])
-        st["seen"].append(p["id"])
-    if posts:
-        st["last_id"] = str(max(int(st.get("last_id", "0")), int(posts[0]["id"])))
-    save_state(st)
+            print("No new matching posts, nothing sent.")
+        if verbose:
+            print("Dry run: state not updated.")
+            print(f"{len(new)} new post(s), {len(matching)} matching")
+        return
     if matching:
-        notify(matching, dry)
+        # Raises unless the webhook returned 2xx. State is still the old file.
+        notify(matching, False)
     elif verbose:
         print("No new matching posts, nothing sent.")
+    st["seen"] = list(st["seen"]) + skipped_ids + [p["id"] for p in matching]
+    _advance_last_id(st, posts)
+    if st["seen"] != before_seen or st["last_id"] != before_last:
+        save_state(st)
     if verbose:
         print(f"{len(new)} new post(s), {len(matching)} matching")
 
@@ -343,10 +476,16 @@ def main():
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args()
     if a.get_chat_id:
-        r = requests.get(
-            f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/getUpdates",
-            timeout=30,
-        ).json()
+        tok = os.environ.get("TELEGRAM_BOT_TOKEN")
+        if not tok:
+            sys.exit("TELEGRAM_BOT_TOKEN must be set")
+        try:
+            r = requests.get(
+                f"https://api.telegram.org/bot{tok}/getUpdates",
+                timeout=30,
+            ).json()
+        except requests.RequestException:
+            sys.exit("Telegram request failed")
         for u in r.get("result", []):
             c = (u.get("message") or {}).get("chat") or {}
             print("chat id:", c.get("id"), c.get("username") or c.get("title"))
@@ -363,6 +502,11 @@ def main():
     while True:
         try:
             check(a.dry_run, a.first_run_send, a.verbose or a.loop)
+        except FetchError as e:
+            print("check failed (fetch):", e, file=sys.stderr)
+            print("Leaving state unchanged.", file=sys.stderr)
+            if not a.loop:
+                sys.exit(0)
         except Exception as e:
             print("check failed:", e, file=sys.stderr)
             if not a.loop:
